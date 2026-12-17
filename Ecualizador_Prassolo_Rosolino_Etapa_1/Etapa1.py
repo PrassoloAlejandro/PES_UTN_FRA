@@ -1,22 +1,24 @@
+import os
 import sys
 import numpy as np
 import sounddevice as sd
 import soundfile as sf
-from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
-                             QHBoxLayout, QSlider, QLabel, QPushButton)
+from PyQt5.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout,
+    QHBoxLayout, QSlider, QLabel, QPushButton, QFileDialog
+)
 from PyQt5.QtCore import Qt
+
 
 # 1. MOTOR DSP (Lógica de Audio)
 class MotorDSP:
-    def __init__(self, filepath):
-        self.data, self.fs = sf.read(filepath, dtype='float32')
-        if len(self.data.shape) > 1:
-            self.data = np.mean(self.data, axis=1) # Pasar a mono
-            
+    def __init__(self):
+        self.data = None
+        self.fs = 44100
         self.blocksize = 1024
         self.current_frame = 0
         self.stream = None
-        
+
         # Parámetros controlables por la GUI (en dB y Ratio)
         self.gate_threshold = -23.0
         self.comp_threshold = -4.0
@@ -25,6 +27,15 @@ class MotorDSP:
         self.window_size = 1024
         self.env_buffer = np.zeros(self.window_size - 1)
         self.gain_buffer = np.ones(255)
+
+    def cargar_archivo(self, filepath):
+        self.detener()
+        self.data, self.fs = sf.read(filepath, dtype='float32')
+        if len(self.data.shape) > 1:
+            self.data = np.mean(self.data, axis=1)  # Pasar a mono
+        self.current_frame = 0
+        self.env_buffer.fill(0.0)
+        self.gain_buffer.fill(1.0)
 
     def moving_average(self, x, buffer):
         datos = np.concatenate((buffer, x))
@@ -35,7 +46,7 @@ class MotorDSP:
     def audio_callback(self, outdata, frames, time, status):
         chunk = self.data[self.current_frame : self.current_frame + frames]
         self.current_frame += frames
-        
+
         if len(chunk) < frames:
             chunk = np.pad(chunk, (0, frames - len(chunk)), 'constant')
             outdata[:, 0] = chunk
@@ -59,13 +70,20 @@ class MotorDSP:
         outdata[:, 0] = chunk * ganancias * self.master_volume
 
     def iniciar(self):
-        if not self.stream:
+        if self.data is None:
+            return
+        if self.stream is not None and not self.stream.active:
+            self.detener()
+        if self.stream is None:
             self.current_frame = 0
             self.env_buffer.fill(0.0)
             self.gain_buffer.fill(1.0)
-            self.stream = sd.OutputStream(samplerate=self.fs, channels=1, 
-                                          callback=self.audio_callback, 
-                                          blocksize=self.blocksize)
+            self.stream = sd.OutputStream(
+                samplerate=self.fs,
+                channels=1,
+                callback=self.audio_callback,
+                blocksize=self.blocksize,
+            )
             self.stream.start()
 
     def detener(self):
@@ -73,6 +91,7 @@ class MotorDSP:
             self.stream.stop()
             self.stream.close()
             self.stream = None
+
 
 # 2. INTERFAZ GRÁFICA (PyQt5)
 class EfectosApp(QMainWindow):
@@ -83,11 +102,20 @@ class EfectosApp(QMainWindow):
 
     def initUI(self):
         self.setWindowTitle('Procesador DSP en Tiempo Real - UTN FRA')
-        self.setGeometry(100, 100, 400, 300)
-        
+        self.setGeometry(100, 100, 420, 340)
+
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
         main_layout = QVBoxLayout(central_widget)
+
+        # Selector de archivo .wav
+        top_layout = QHBoxLayout()
+        btn_cargar = QPushButton('Cargar Audio')
+        btn_cargar.clicked.connect(self.seleccionar_archivo)
+        self.lbl_archivo = QLabel("Pista: Ninguna")
+        top_layout.addWidget(btn_cargar)
+        top_layout.addWidget(self.lbl_archivo, stretch=1)
+        main_layout.addLayout(top_layout)
 
         # Contenedor para los sliders
         sliders_layout = QHBoxLayout()
@@ -103,6 +131,7 @@ class EfectosApp(QMainWindow):
         self.comp_ratio_slider.label_ref.setText("4:1")
         # 4. Slider: Master Volume
         self.vol_slider = self.crear_fader("Volumen\nMaster", 0, 200, 100, self.actualizar_volumen, sliders_layout)
+        self.vol_slider.label_ref.setText("100%")
 
         main_layout.addLayout(sliders_layout)
 
@@ -112,33 +141,39 @@ class EfectosApp(QMainWindow):
         btn_play.clicked.connect(self.motor.iniciar)
         btn_stop = QPushButton('■ Detener')
         btn_stop.clicked.connect(self.motor.detener)
-        
+
         btn_layout.addWidget(btn_play)
         btn_layout.addWidget(btn_stop)
         main_layout.addLayout(btn_layout)
 
+    def seleccionar_archivo(self):
+        filepath, _ = QFileDialog.getOpenFileName(self, "Seleccionar Pista", "", "Audio (*.wav)")
+        if filepath:
+            self.lbl_archivo.setText(f"Pista: {os.path.basename(filepath)}")
+            self.motor.cargar_archivo(filepath)
+
     def crear_fader(self, nombre, min_val, max_val, val_inicial, funcion, layout):
         vbox = QVBoxLayout()
-        
+
         label = QLabel(nombre)
         label.setAlignment(Qt.AlignCenter)
-        
+
         slider = QSlider(Qt.Vertical)
         slider.setMinimum(min_val)
         slider.setMaximum(max_val)
         slider.setValue(val_inicial)
         slider.valueChanged.connect(funcion)
-        
+
         valor_label = QLabel(str(val_inicial))
         valor_label.setAlignment(Qt.AlignCenter)
-        
+
         # Guardamos la etiqueta en el slider para actualizarla
-        slider.label_ref = valor_label 
-        
+        slider.label_ref = valor_label
+
         vbox.addWidget(label)
         vbox.addWidget(slider, alignment=Qt.AlignHCenter)
         vbox.addWidget(valor_label)
-        
+
         layout.addLayout(vbox)
         return slider
 
@@ -159,16 +194,15 @@ class EfectosApp(QMainWindow):
         self.vol_slider.label_ref.setText(f"{val}%")
         self.motor.master_volume = val / 100.0
 
+
 # 3. EJECUCIÓN
 if __name__ == '__main__':
-    archivo_audio = 'JoeBonamassa.wav'
-    
     app = QApplication(sys.argv)
-    
+
     try:
-        motor = MotorDSP(archivo_audio)
+        motor = MotorDSP()
         ventana = EfectosApp(motor)
         ventana.show()
         sys.exit(app.exec_())
     except Exception as e:
-        print(f"Error al cargar el archivo de audio: {e}")
+        print(f"Error al iniciar la aplicación: {e}")
